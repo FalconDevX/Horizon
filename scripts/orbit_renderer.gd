@@ -22,13 +22,14 @@ var edit_active: bool = false
 var edit_original_radius: float = 0.0
 var colorblind: bool = false
 
-# Cache green AP preview.  A projected interplanetary route is intentionally
-# refreshed slowly: it remains readable while the ship moves and avoids a
-# costly full reconstruction every rendered frame.
+# Cache green AP preview briefly. Keeping it too long makes the first segment
+# snap from the live ship to an old predicted path.
 var _planned_cache: Dictionary = {}
-const _PLANNED_CACHE_FRAMES := 30
-const REDRAW_INTERVAL := 0.066
-var _redraw_elapsed := REDRAW_INTERVAL
+const PLAN_REFRESH_MSEC := 250
+var _display_plan := PackedVector2Array()
+var _display_target_id: int = 0
+var _display_altitude: float = -1.0
+var _visual_delta: float = 0.0
 
 
 func _ready() -> void:
@@ -36,10 +37,8 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
-	_redraw_elapsed += delta
-	if _redraw_elapsed >= REDRAW_INTERVAL:
-		_redraw_elapsed = 0.0
-		queue_redraw()
+	_visual_delta = delta
+	queue_redraw()
 
 
 func _draw() -> void:
@@ -64,15 +63,7 @@ func _draw() -> void:
 			)
 			_draw_body_orbit(selected_target, EDITED, px * 1.35, false)
 		else:
-			var active_plan := {}
-			if ship.autopilot_target == selected_target and not ship.surface_mode_active:
-				active_plan = _cached_autopilot_plan(selected_target)
-			var orbit_center: Vector2 = active_plan.get("orbit_center", selected_target.global_position)
-			_draw_target_orbit_ring(selected_target, px, ship.autopilot_target == selected_target, orbit_center)
-			# Computing a route is useful only for an active mission.  Removing it
-			# while merely browsing targets eliminates the remaining map stutter.
-			if not ship.surface_mode_active and ship.autopilot_target == selected_target:
-				_draw_full_planned_trajectory(selected_target, px, true, active_plan)
+			_draw_target_orbit_ring(selected_target, px, ship.autopilot_target == selected_target)
 	if edit_active and selected_target:
 		_draw_target_orbit_ring(selected_target, px, true)
 	if not ship.surface_mode_active and ship.landed_on == null:
@@ -85,8 +76,18 @@ func _draw_current_ship_orbit(width: float) -> void:
 	var state := universe.orbit_status(ship.global_position, ship.velocity)
 	if state.get("focus", null) != null and not bool(state.get("bound", false)):
 		state = universe.solar_orbit_status(ship.global_position, ship.velocity)
+	var cam := get_viewport().get_camera_2d()
+	var zoom := cam.zoom.x if cam else 1.0
+	var rel_position: Vector2 = state["relative_position"]
+	var extent := rel_position.length()
+	if bool(state.get("bound", false)):
+		extent = maxf(extent, float(state["ap"]) + float(state["radius"]))
+	# Subpixel chord error for circular orbits; increase resolution on zoom.
+	# Sample the physical conic directly, without spline distortion.
+	var screen_extent := maxf(extent * zoom, 1.0)
+	var sample_count := clampi(int(ceil(PI * sqrt(screen_extent / 0.20))) + 1, 720, 8192)
 	var points := OrbitalPhysics.sample_conic(
-		state["relative_position"], state["relative_velocity"], state["mu"], 220
+		state["relative_position"], state["relative_velocity"], state["mu"], sample_count
 	)
 	if points.size() < 2:
 		return
@@ -129,7 +130,10 @@ func _draw_orbit_circle(center: Vector2, radius: float, color: Color, width: flo
 		return
 	var cam := get_viewport().get_camera_2d()
 	var zoom := cam.zoom.x if cam else 1.0
-	var points := clampi(int(radius * zoom * 1.35), 512, 2048)
+	var screen_radius := radius * zoom
+	if screen_radius < 2.0:
+		return
+	var points := clampi(int(screen_radius * 1.1), 96, 720)
 	if dashed:
 		var previous := center + Vector2(radius, 0.0)
 		for i in range(1, points + 1):
@@ -261,12 +265,13 @@ func _draw_dashed_polyline(points: PackedVector2Array, color: Color, width: floa
 
 
 func _draw_target_orbit_ring(
-	target: ProcPlanet, width: float, is_active_ap: bool, orbit_center: Vector2 = Vector2.ZERO
+	target: ProcPlanet, width: float, is_active_ap: bool
 ) -> void:
 	if target == null:
 		return
-	if orbit_center == Vector2.ZERO:
-		orbit_center = target.global_position
+	# This ring describes the orbit around the live planet, not the cached
+	# prediction. A cached center makes it jump whenever the plan refreshes.
+	var orbit_center := target.global_position
 	var cam := get_viewport().get_camera_2d()
 	var zoom := cam.zoom.x if cam else 1.0
 	var target_orbit_r := target.radius + (ship.get_target_orbit_altitude(target) if ship else target.lowest_orbit_altitude() * 1.35)
@@ -308,6 +313,18 @@ func _draw_full_planned_trajectory(
 	# the ship whenever time acceleration is enabled.
 	pts = pts.duplicate()
 	pts[0] = ship.global_position
+	pts = _smooth_polyline(pts, 5, 180)
+	var altitude := ship.get_target_orbit_altitude(target)
+	if _display_target_id != target.get_instance_id() or not is_equal_approx(_display_altitude, altitude) or _display_plan.size() != pts.size():
+		_display_plan = pts.duplicate()
+		_display_target_id = target.get_instance_id()
+		_display_altitude = altitude
+	else:
+		var blend := 1.0 - exp(-_visual_delta / 0.10)
+		for i in range(1, pts.size()):
+			_display_plan[i] = _display_plan[i].lerp(pts[i], blend)
+	_display_plan[0] = ship.global_position
+	pts = _display_plan
 	var status := str(plan.get("status", "horizon"))
 	# Green always means the planned autopilot course.  Only a real collision is
 	# red; an incomplete forecast must not look like a different, yellow route.
@@ -316,12 +333,12 @@ func _draw_full_planned_trajectory(
 	# 1. Soft glowing underlay for visibility against dark space
 	var glow_col := route_col
 	glow_col.a = 0.25 if is_active else 0.16
-	draw_polyline(pts, glow_col, width * 2.8, true)
+	_draw_round_polyline(pts, glow_col, width * 2.8)
 
 	# 2. Crisp, antialiased core trajectory line
 	var core_col := route_col
 	core_col.a = 0.95 if is_active else 0.75
-	draw_polyline(pts, core_col, width * 1.15, true)
+	_draw_round_polyline(pts, core_col, width * 1.15)
 
 	# The end marker is the result of the actual simulation: green means target
 	# orbit reached, orange means the bounded forecast horizon, red means a body
@@ -336,21 +353,31 @@ func _cached_autopilot_plan(target: ProcPlanet) -> Dictionary:
 	if target == null or ship == null:
 		return {}
 	var key := target.get_instance_id()
-	var frame := Engine.get_process_frames()
+	var now := Time.get_ticks_msec()
 	var alt := ship.get_target_orbit_altitude(target)
 	var entry: Dictionary = _planned_cache.get(key, {})
 	var fresh := true
-	if entry.has("plan") and int(entry.get("frame", -999)) + _PLANNED_CACHE_FRAMES >= frame:
-		# Rebuild only on the timed cadence (four seconds at 60 FPS) or a genuine
-		# mission change. Rebuilding from every position/velocity twitch was the
-		# source of the severe map stutter during time warp.
+	if entry.has("plan") and int(entry.get("time", -999)) + PLAN_REFRESH_MSEC >= now:
+		var cached_pos: Vector2 = entry.get("pos", ship.global_position)
+		var cached_vel: Vector2 = entry.get("vel", ship.velocity)
+		var moved := cached_pos.distance_to(ship.global_position)
+		var dv := cached_vel.distance_to(ship.velocity)
 		if is_equal_approx(float(entry.get("alt", -1.0)), alt):
-			if int(entry.get("dir", 0)) == int(ship._autopilot_direction) and entry.get("landed", null) == ship.landed_on:
+			if (
+				int(entry.get("dir", 0)) == int(ship._autopilot_direction)
+				and entry.get("landed", null) == ship.landed_on
+				and moved < 650.0
+				and dv < 18.0
+			):
 				fresh = false
 	if fresh:
 		entry = {
-			"plan": ship.get_autopilot_plan(target, 72),
-			"frame": frame,
+			"plan": {
+				"points": ship.get_planned_autopilot_trajectory(target, 120),
+				"status": "ok",
+				"orbit_center": target.global_position,
+			},
+			"time": now,
 			"pos": ship.global_position,
 			"vel": ship.velocity,
 			"alt": alt,
@@ -359,6 +386,44 @@ func _cached_autopilot_plan(target: ProcPlanet) -> Dictionary:
 		}
 		_planned_cache[key] = entry
 	return entry["plan"]
+
+
+func _draw_round_polyline(points: PackedVector2Array, color: Color, width: float) -> void:
+	if points.size() < 2:
+		return
+	draw_polyline(points, color, width, true)
+	var cap_radius := width * 0.5
+	for i in points.size():
+		if i == 0 or i == points.size() - 1 or i % 4 == 0:
+			draw_circle(points[i], cap_radius, color, true, -1.0, true)
+
+
+func _smooth_polyline(points: PackedVector2Array, subdivisions: int = 4, max_points: int = 180) -> PackedVector2Array:
+	if points.size() < 4 or subdivisions <= 1:
+		return points
+	var result := PackedVector2Array()
+	# Distribute the budget across the entire route, including its endpoint.
+	var count := mini((points.size() - 1) * subdivisions + 1, max_points)
+	for sample_index in range(count):
+		var parameter := float(sample_index) * float(points.size() - 1) / float(count - 1)
+		var i := mini(int(parameter), points.size() - 2)
+		var p0 := points[maxi(i - 1, 0)]
+		var p1 := points[i]
+		var p2 := points[i + 1]
+		var p3 := points[mini(i + 2, points.size() - 1)]
+		result.append(_catmull_rom(p0, p1, p2, p3, parameter - float(i)))
+	return result
+
+
+func _catmull_rom(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+	var t2 := t * t
+	var t3 := t2 * t
+	return (
+		(p1 * 2.0)
+		+ (-p0 + p2) * t
+		+ (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+		+ (-p0 + p1 * 3.0 - p2 * 3.0 + p3) * t3
+	) * 0.5
 
 
 func _cached_planned_trajectory(target: ProcPlanet) -> PackedVector2Array:

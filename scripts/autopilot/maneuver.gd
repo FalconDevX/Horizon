@@ -12,7 +12,7 @@ enum TriggerType {
 
 # Legacy compatibility enums for existing callsites
 enum Trigger { IMMEDIATE, PERIAPSIS, APOAPSIS }
-enum Direction { PROGRADE, RETROGRADE, RADIAL_OUT, RADIAL_IN }
+enum Direction { PROGRADE, RETROGRADE, RADIAL_OUT, RADIAL_IN, TANGENTIAL }
 
 var reference_body: ProcPlanet = null
 var label: String = ""

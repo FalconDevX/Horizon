@@ -2,6 +2,14 @@
 
 const CELL := 1.0
 const ZOOM := 36.0
+const CATEGORY_ICONS: Dictionary = {
+	"cockpit": preload("res://assets/modules/cockpit.png"),
+	"frame": preload("res://assets/modules/frame.png"),
+	"tank": preload("res://assets/modules/tank.png"),
+	"engine": preload("res://assets/modules/engine.png"),
+	"rcs": preload("res://assets/modules/rcs.png"),
+	"cargo": preload("res://assets/modules/cargo.png"),
+}
 
 var graph := ModuleGraph.new()
 var selected_id: String = "frame"
@@ -163,13 +171,18 @@ func _draw_hud() -> void:
 	var ids := ModuleCatalog.palette_ids()
 	for i in ids.size():
 		var def := ModuleCatalog.get_def(ids[i])
-		var rect := Rect2(16, 56 + i * 48, 188, 40)
+		var rect := Rect2(12, 52 + i * 58, 196, 52)
 		_palette_rects.append({"id": ids[i], "rect": rect})
 		var bg := Color(0.12, 0.22, 0.3, 0.95) if ids[i] == selected_id else Color(0.08, 0.12, 0.18, 0.95)
 		_hud.draw_rect(rect, bg, true)
 		if def:
-			_hud.draw_rect(Rect2(rect.position.x + 8, rect.position.y + 10, 18, 18), def.fill, true)
-			_hud.draw_string(_font, rect.position + Vector2(34, 26), def.display_name, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(0.9, 0.95, 1.0))
+			var icon: Texture2D = CATEGORY_ICONS.get(def.role)
+			var icon_rect := Rect2(rect.position.x + 4, rect.position.y + 4, 44, 44)
+			if icon:
+				_hud.draw_texture_rect(icon, icon_rect, false)
+			else:
+				_hud.draw_rect(Rect2(rect.position.x + 14, rect.position.y + 16, 20, 20), def.fill, true)
+			_hud.draw_string(_font, rect.position + Vector2(56, 32), def.display_name, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(0.9, 0.95, 1.0))
 	var stats := graph.stats()
 	var info := "paliwo %.0f   HP %.0f   silniki %d" % [stats.fuel, stats.hull, stats.engine_count]
 	_hud.draw_string(_font, Vector2(240, 32), info, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(0.75, 0.88, 1.0, 0.85))

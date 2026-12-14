@@ -25,6 +25,10 @@ static func plan_circular_orbit(
 	var e := orbit_state.eccentricity
 	var a := orbit_state.semi_major_axis
 
+	if not orbit_state.is_bound or pe <= frame.body_radius + 1.0 or not _is_finite(a):
+		_plan_initial_capture(plan, frame, orbit_state, target_radius)
+		return plan
+
 	# Case 1: Already in target circular orbit
 	var is_radius_close := absf(pe - target_radius) < RADIUS_TOLERANCE_METERS and absf(ap - target_radius) < RADIUS_TOLERANCE_METERS
 	if e < ECCENTRICITY_CIRCULAR_THRESHOLD and is_radius_close:
@@ -110,6 +114,55 @@ static func _plan_hohmann_from_circular(
 	plan.expected_final_periapsis = r2
 	plan.expected_final_apoapsis = r2
 	plan.status = "PLANNED"
+
+
+static func _plan_initial_capture(
+	plan: AutopilotPlan,
+	frame: OrbitalFrame,
+	orbit_state: OrbitState,
+	target_radius: float
+) -> void:
+	var current_r := maxf(orbit_state.radius, frame.body_radius + 1.0)
+	var safe_target := maxf(target_radius, current_r)
+	var desired_speed := OrbitalPhysics.circular_speed(frame.mu, current_r)
+	var tangential_speed := absf(orbit_state.tangential_velocity)
+	var dv1 := maxf(desired_speed - tangential_speed, 8.0)
+
+	var m1 := Maneuver.new()
+	m1.reference_body = frame.body
+	m1.label = "Initial Orbit Insertion"
+	m1.trigger_type = Maneuver.TriggerType.IMMEDIATE
+	m1.direction = Maneuver.Direction.TANGENTIAL
+	m1.delta_v = dv1
+	m1.remaining_delta_v = m1.delta_v
+	m1.expected_periapsis_radius = current_r
+	m1.expected_apoapsis_radius = safe_target
+	plan.add_maneuver(m1)
+
+	if safe_target > current_r + RADIUS_TOLERANCE_METERS:
+		var a_transfer := (current_r + safe_target) * 0.5
+		var v_ap_transfer := sqrt(frame.mu * (2.0 / safe_target - 1.0 / a_transfer))
+		var v_target := sqrt(frame.mu / safe_target)
+		var dv2 := maxf(0.0, v_target - v_ap_transfer)
+		if dv2 > 0.5:
+			var m2 := Maneuver.new()
+			m2.reference_body = frame.body
+			m2.label = "Circularize Initial Orbit"
+			m2.trigger_type = Maneuver.TriggerType.APOAPSIS
+			m2.direction = Maneuver.Direction.PROGRADE
+			m2.delta_v = dv2
+			m2.remaining_delta_v = m2.delta_v
+			m2.expected_periapsis_radius = safe_target
+			m2.expected_apoapsis_radius = safe_target
+			plan.add_maneuver(m2)
+
+	plan.expected_final_periapsis = safe_target
+	plan.expected_final_apoapsis = safe_target
+	plan.status = "PLANNED"
+
+
+static func _is_finite(value: float) -> bool:
+	return value < INF and value > -INF and not is_nan(value)
 
 
 static func _plan_from_eccentric(

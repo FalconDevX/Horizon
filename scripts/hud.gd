@@ -39,6 +39,7 @@ var map_pan := Vector2.ZERO
 var map_zoom: float = 1.0
 
 var _paint: Control
+var _cursor_paint: Control
 var _font: Font
 var _pause_buttons: Array[Dictionary] = []
 var _warp_buttons: Array[Dictionary] = []
@@ -58,6 +59,10 @@ func _ready() -> void:
 	_paint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_paint.draw.connect(_on_draw)
 	add_child(_paint)
+	_cursor_paint = Control.new()
+	_cursor_paint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_cursor_paint.draw.connect(_draw_crosshair)
+	add_child(_cursor_paint)
 	for step in WARP_STEPS:
 		var button := Button.new()
 		button.flat = true
@@ -105,6 +110,10 @@ func _process(delta: float) -> void:
 				cursor_over_warp = true
 				break
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if help_open or pause_open or map_open or cursor_over_warp else Input.MOUSE_MODE_HIDDEN
+	_cursor_paint.visible = Input.mouse_mode == Input.MOUSE_MODE_HIDDEN and ship != null and universe != null
+	_cursor_paint.modulate.a = hud_intensity
+	_cursor_paint.position = get_viewport().get_mouse_position()
+	_cursor_paint.queue_redraw()
 
 
 func reset_map_view() -> void:
@@ -195,8 +204,9 @@ func _tick_map_pan(delta: float) -> void:
 
 func _map_center() -> Vector2:
 	var vp := _hud_size()
-	var panel := Rect2(vp.x * 0.06, vp.y * 0.08, vp.x * 0.88, vp.y * 0.84)
-	return panel.position + panel.size * 0.5
+	var panel := Rect2(vp.x * 0.035, vp.y * 0.055, vp.x * 0.93, vp.y * 0.89)
+	var map_area := Rect2(panel.position + Vector2(18, 68), panel.size - Vector2(250, 88))
+	return map_area.position + map_area.size * 0.5
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -239,7 +249,6 @@ func _on_draw() -> void:
 		_draw_target_card(vp)
 		_draw_telemetry_panel(vp)
 		_draw_minimap(vp)
-		_draw_crosshair(vp)
 		_draw_warp_indicator(vp)
 		_draw_autopilot_debug_panel(vp)
 	_draw_notifications(vp)
@@ -512,29 +521,65 @@ func _radar_dot(c: Vector2, k: float, r: float, world: Vector2, col: Color, sele
 
 
 func _draw_system_map(vp: Vector2) -> void:
-	_paint.draw_rect(Rect2(Vector2.ZERO, vp), Color(0.02, 0.03, 0.06, 0.82), true)
-	var panel := Rect2(vp.x * 0.06, vp.y * 0.08, vp.x * 0.88, vp.y * 0.84)
-	_paint.draw_rect(panel, PANEL, true)
-	_paint.draw_rect(panel, CYAN, false, 1.2)
-	_paint.draw_string(_font, panel.position + Vector2(24, 32), "MAPA UKŁADU", HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color(0.9, 0.96, 1.0))
-	var map_center := panel.position + panel.size * 0.5 + map_pan
+	_paint.draw_rect(Rect2(Vector2.ZERO, vp), Color(0.01, 0.018, 0.035, 0.96), true)
+	var panel := Rect2(vp.x * 0.035, vp.y * 0.055, vp.x * 0.93, vp.y * 0.89)
+	_paint.draw_rect(panel, Color(0.025, 0.05, 0.085, 0.96), true)
+	_paint.draw_rect(panel, CYAN_DIM, false, 1.2)
+	var header_bottom := panel.position.y + 54.0
+	_paint.draw_line(Vector2(panel.position.x, header_bottom), Vector2(panel.end.x, header_bottom), Color(0.3, 0.7, 0.9, 0.22), 1.0)
+	_paint.draw_string(_font, panel.position + Vector2(22, 34), "MAPA UKŁADU  //  %05d" % system_seed, HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color(0.9, 0.96, 1.0))
+	_paint.draw_string(_font, Vector2(panel.end.x - 360.0, panel.position.y + 32.0), "Rolka: zoom   przeciągnij: przesuń   M/Esc: zamknij", HORIZONTAL_ALIGNMENT_RIGHT, 338.0, 11, CYAN_DIM)
+	var map_area := Rect2(panel.position + Vector2(18, 68), panel.size - Vector2(250, 88))
+	_paint.draw_rect(map_area, Color(0.012, 0.027, 0.05, 0.82), true)
+	_paint.draw_rect(map_area, Color(0.3, 0.65, 0.82, 0.18), false, 1.0)
+	var map_center := map_area.position + map_area.size * 0.5 + map_pan
 	var extent := 1.0
 	for planet in universe.planets:
-		extent = maxf(extent, planet.orbit_radius if planet.parent_body == null else planet.global_position.length())
+		if planet.parent_body == null:
+			extent = maxf(extent, planet.orbit_radius + planet.radius)
 	extent = maxf(extent, ship.global_position.length())
-	var map_scale := minf(panel.size.x, panel.size.y) * 0.38 / maxf(extent, 1.0) * map_zoom
-	_paint.draw_circle(map_center, 8.0, Color(1.0, 0.85, 0.4))
+	var map_scale := minf(map_area.size.x, map_area.size.y) * 0.43 / maxf(extent, 1.0) * map_zoom
+	for grid in range(1, 5):
+		_paint.draw_arc(map_center, minf(map_area.size.x, map_area.size.y) * 0.1 * grid, 0, TAU, 128, Color(0.3, 0.65, 0.82, 0.07), 1.0, true)
+	_paint.draw_line(Vector2(map_area.position.x, map_center.y), Vector2(map_area.end.x, map_center.y), Color(0.3, 0.65, 0.82, 0.08), 1.0)
+	_paint.draw_line(Vector2(map_center.x, map_area.position.y), Vector2(map_center.x, map_area.end.y), Color(0.3, 0.65, 0.82, 0.08), 1.0)
+	_paint.draw_circle(map_center, 12.0, Color(1.0, 0.67, 0.18, 0.12))
+	_paint.draw_circle(map_center, 5.5, Color(1.0, 0.82, 0.34))
 	for planet in universe.planets:
 		if planet.parent_body == null:
-			_paint.draw_arc(map_center, planet.orbit_radius * map_scale, 0, TAU, 160, Color(0.45, 0.7, 0.85, 0.22), 1.2, true)
+			_paint.draw_arc(map_center, planet.orbit_radius * map_scale, 0, TAU, 192, Color(0.45, 0.7, 0.85, 0.19), 1.0, true)
+		else:
+			var parent_pos := map_center + planet.parent_body.global_position * map_scale
+			_paint.draw_arc(parent_pos, planet.orbit_radius * map_scale, 0, TAU, 64, Color(0.6, 0.7, 0.78, 0.14), 1.0, true)
 		var pos := map_center + planet.global_position * map_scale
-		var col := Color(0.4, 0.95, 1.0) if planet == selected_target else Color(0.65, 0.8, 0.9)
-		_paint.draw_circle(pos, 4.0 + planet.radius * map_scale * 0.08, col)
-		_paint.draw_string(_font, pos + Vector2(8, -4), planet.planet_name, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.85, 0.92, 1.0, 0.8))
+		var selected := planet == selected_target
+		var col := CYAN if selected else (Color(0.68, 0.76, 0.82) if planet.is_moon() else planet.map_color().lightened(0.28))
+		var dot_radius := 3.0 if planet.is_moon() else 5.0
+		if selected:
+			_paint.draw_circle(pos, dot_radius + 7.0, Color(CYAN.r, CYAN.g, CYAN.b, 0.15))
+			_paint.draw_arc(pos, dot_radius + 5.0, 0, TAU, 32, CYAN, 1.3, true)
+		_paint.draw_circle(pos, dot_radius, col)
+		if not planet.is_moon() or selected or map_zoom >= 2.0:
+			_paint.draw_string(_font, pos + Vector2(dot_radius + 7.0, -4), planet.planet_name, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.88, 0.94, 1.0, 0.9))
 	var ship_pos := map_center + ship.global_position * map_scale
+	_paint.draw_circle(ship_pos, 10.0, Color(1.0, 0.95, 0.75, 0.1))
 	_paint.draw_colored_polygon(PackedVector2Array([
 		ship_pos + Vector2(0, -7), ship_pos + Vector2(-5, 6), ship_pos + Vector2(5, 6),
-	]), Color(0.95, 0.98, 1.0))
+	]), Color(1.0, 0.94, 0.62))
+	var info_x := map_area.end.x + 18.0
+	_paint.draw_string(_font, Vector2(info_x, map_area.position.y + 18.0), "LEGENDA", HORIZONTAL_ALIGNMENT_LEFT, 190.0, 12, CYAN_DIM)
+	_paint.draw_circle(Vector2(info_x + 5, map_area.position.y + 42), 5.0, Color(1.0, 0.82, 0.34))
+	_paint.draw_string(_font, Vector2(info_x + 18, map_area.position.y + 46), "Gwiazda", HORIZONTAL_ALIGNMENT_LEFT, 160.0, 11, Color(0.85, 0.92, 1.0))
+	_paint.draw_circle(Vector2(info_x + 5, map_area.position.y + 66), 5.0, Color(0.62, 0.82, 0.9))
+	_paint.draw_string(_font, Vector2(info_x + 18, map_area.position.y + 70), "Planeta", HORIZONTAL_ALIGNMENT_LEFT, 160.0, 11, Color(0.85, 0.92, 1.0))
+	_paint.draw_circle(Vector2(info_x + 5, map_area.position.y + 90), 3.0, Color(0.68, 0.76, 0.82))
+	_paint.draw_string(_font, Vector2(info_x + 18, map_area.position.y + 94), "Księżyc", HORIZONTAL_ALIGNMENT_LEFT, 160.0, 11, Color(0.85, 0.92, 1.0))
+	_paint.draw_string(_font, Vector2(info_x, map_area.position.y + 134), "ZOOM  %.0f%%" % (map_zoom * 100.0), HORIZONTAL_ALIGNMENT_LEFT, 190.0, 12, CYAN)
+	if selected_target:
+		_paint.draw_string(_font, Vector2(info_x, map_area.position.y + 176), "AKTUALNY CEL", HORIZONTAL_ALIGNMENT_LEFT, 190.0, 10, CYAN_DIM)
+		_paint.draw_string(_font, Vector2(info_x, map_area.position.y + 198), selected_target.planet_name, HORIZONTAL_ALIGNMENT_LEFT, 190.0, 15, CYAN)
+		var target_distance := ship.global_position.distance_to(selected_target.global_position) - selected_target.radius
+		_paint.draw_string(_font, Vector2(info_x, map_area.position.y + 220), format_km(maxf(target_distance, 0.0)), HORIZONTAL_ALIGNMENT_LEFT, 190.0, 12, Color(0.85, 0.92, 1.0))
 
 
 func _draw_offscreen_target(vp: Vector2) -> void:
@@ -555,12 +600,11 @@ func _draw_offscreen_target(vp: Vector2) -> void:
 	]), Color(0.35, 0.95, 1.0, 0.86))
 
 
-func _draw_crosshair(_vp: Vector2) -> void:
-	var c := _paint.get_local_mouse_position()
-	_paint.draw_line(c + Vector2(-10, 0), c + Vector2(-3, 0), CYAN_DIM, 1.0, true)
-	_paint.draw_line(c + Vector2(3, 0), c + Vector2(10, 0), CYAN_DIM, 1.0, true)
-	_paint.draw_line(c + Vector2(0, -10), c + Vector2(0, -3), CYAN_DIM, 1.0, true)
-	_paint.draw_line(c + Vector2(0, 3), c + Vector2(0, 10), CYAN_DIM, 1.0, true)
+func _draw_crosshair() -> void:
+	_cursor_paint.draw_line(Vector2(-10, 0), Vector2(-3, 0), CYAN_DIM, 1.0, true)
+	_cursor_paint.draw_line(Vector2(3, 0), Vector2(10, 0), CYAN_DIM, 1.0, true)
+	_cursor_paint.draw_line(Vector2(0, -10), Vector2(0, -3), CYAN_DIM, 1.0, true)
+	_cursor_paint.draw_line(Vector2(0, 3), Vector2(0, 10), CYAN_DIM, 1.0, true)
 
 
 func _draw_notifications(vp: Vector2) -> void:
@@ -622,8 +666,11 @@ func _activate_pause_button(id: String) -> void:
 			pause_open = false
 			help_open = true
 		"hangar":
-			pause_open = false
-			get_tree().change_scene_to_file("res://scenes/hangar.tscn")
+			if SurveyShip.HANGAR_ENABLED:
+				pause_open = false
+				get_tree().change_scene_to_file("res://scenes/hangar.tscn")
+			else:
+				notify("Hangar modułowy jest tymczasowo wyłączony")
 		"quality":
 			surface_quality = (surface_quality + 1) % 3
 			if universe:

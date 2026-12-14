@@ -181,7 +181,8 @@ func gravity_at(world: Vector2) -> Vector2:
 	var primary := dominant_body(world)
 	if primary == null:
 		return OrbitalPhysics.gravity_at(world, Vector2.ZERO, sun_mu(), sun_radius * 1.05)
-	return primary.gravity_at(world)
+	# Patched-conic motion is relative to an accelerating orbital center.
+	return primary.gravity_at(world) + primary.orbital_acceleration()
 
 
 func gravity_at_time(world: Vector2, seconds_ahead: float) -> Vector2:
@@ -203,7 +204,7 @@ func gravity_at_time(world: Vector2, seconds_ahead: float) -> Vector2:
 			selected_position = position
 	if selected == null:
 		return OrbitalPhysics.gravity_at(world, Vector2.ZERO, sun_mu(), sun_radius * 1.05)
-	return OrbitalPhysics.gravity_at(world, selected_position, selected.mu, selected.radius * 0.55)
+	return OrbitalPhysics.gravity_at(world, selected_position, selected.mu, selected.radius * 0.55) + selected.orbital_acceleration(seconds_ahead)
 
 
 func collision_at_time(world: Vector2, seconds_ahead: float, clearance: float = 0.0) -> Dictionary:

@@ -23,6 +23,7 @@ var desired_throttle: float = 0.0
 var _burn_start_rel_velocity: Vector2 = Vector2.ZERO
 var _burn_axis: Vector2 = Vector2.ZERO
 var _initial_maneuver_dv: float = 0.0
+var _estimated_delivered_dv: float = 0.0
 var _time_in_state: float = 0.0
 
 
@@ -91,18 +92,22 @@ func _tick_wait_for_trigger(ship: SurveyShip, orbit_state: OrbitState, dt: float
 		Maneuver.TriggerType.IMMEDIATE:
 			state = State.ORIENT
 			_time_in_state = 0.0
+			_tick_orient(ship, orbit_state, 0.0)
 		Maneuver.TriggerType.PERIAPSIS:
 			if orbit_state.time_to_pe <= burn_lead + orient_lead or is_nan(orbit_state.time_to_pe):
 				state = State.ORIENT
 				_time_in_state = 0.0
+				_tick_orient(ship, orbit_state, 0.0)
 		Maneuver.TriggerType.APOAPSIS:
 			if orbit_state.time_to_ap <= burn_lead + orient_lead or is_nan(orbit_state.time_to_ap):
 				state = State.ORIENT
 				_time_in_state = 0.0
+				_tick_orient(ship, orbit_state, 0.0)
 		Maneuver.TriggerType.TIME:
 			if active_maneuver.trigger_time <= _time_in_state + burn_lead + orient_lead:
 				state = State.ORIENT
 				_time_in_state = 0.0
+				_tick_orient(ship, orbit_state, 0.0)
 
 
 func _tick_orient(ship: SurveyShip, orbit_state: OrbitState, dt: float) -> void:
@@ -118,6 +123,8 @@ func _tick_orient(ship: SurveyShip, orbit_state: OrbitState, dt: float) -> void:
 			_burn_axis = frame.radial_out(rel_pos)
 		Maneuver.Direction.RADIAL_IN:
 			_burn_axis = frame.radial_in(rel_pos)
+		Maneuver.Direction.TANGENTIAL:
+			_burn_axis = frame.tangential(rel_pos, rel_vel)
 		_:
 			_burn_axis = frame.prograde(rel_pos, rel_vel)
 
@@ -151,8 +158,10 @@ func _tick_orient(ship: SurveyShip, orbit_state: OrbitState, dt: float) -> void:
 	if ready_to_fire:
 		_burn_start_rel_velocity = frame.relative_velocity(ship.velocity)
 		_initial_maneuver_dv = active_maneuver.remaining_delta_v
+		_estimated_delivered_dv = 0.0
 		state = State.BURN
 		_time_in_state = 0.0
+		_tick_burn(ship, orbit_state, 0.0)
 
 
 func _tick_burn(ship: SurveyShip, orbit_state: OrbitState, dt: float) -> void:
@@ -164,13 +173,12 @@ func _tick_burn(ship: SurveyShip, orbit_state: OrbitState, dt: float) -> void:
 		desired_throttle = 0.0
 		return
 
-	var current_rel_vel := frame.relative_velocity(ship.velocity)
-	var delivered_dv := (current_rel_vel - _burn_start_rel_velocity).dot(_burn_axis)
-	if delivered_dv > 0.0:
-		active_maneuver.remaining_delta_v = maxf(0.0, _initial_maneuver_dv - delivered_dv)
+	var accel := maxf(ControlModel.main_acceleration(ship), 0.1)
+	if desired_throttle > 0.0:
+		_estimated_delivered_dv += accel * desired_throttle * dt
+		active_maneuver.remaining_delta_v = maxf(0.0, _initial_maneuver_dv - _estimated_delivered_dv)
 
 	var rem_dv := active_maneuver.remaining_delta_v
-	var accel := maxf(ControlModel.main_acceleration(ship), 0.1)
 	var stopping_dv := accel * dt * 2.0
 
 	# Progressive throttle policy

@@ -71,14 +71,13 @@ float ridge_noise(vec3 p) {
 }
 
 float terrain_height(vec3 sphere_point) {
-	float detail_scale = clamp(surface_detail_scale, 1.0, 3.0);
 	float continents = noise3d(sphere_point * 2.2);
 	float mountains = ridge_noise(sphere_point * 5.8 + vec3(2.1, -1.4, 0.8));
 	float detail = 0.5;
 	if (quality >= 1 && lod > 0.3) {
 		// Closer orbital views (higher surface_detail_scale) pull in denser relief
 		// so the space disk matches the surface-mode ground texture.
-		detail = noise3d(sphere_point * (13.0 * mix(1.0, detail_scale, 0.65)) + vec3(4.7, -2.1, 1.3));
+		detail = noise3d(sphere_point * 20.0 + vec3(4.7, -2.1, 1.3));
 	}
 	float base = smoothstep(0.32, 0.68, continents);
 	float height = base * 0.55 + mountains * 0.32 + detail * 0.13;
@@ -110,7 +109,7 @@ vec3 shade_surface(vec3 planet_normal, float terrain, float moisture) {
 		float craters = ridge_noise(planet_normal * 8.5 + vec3(seed * 0.3, 1.2, -0.8));
 		float dunes = ridge_noise(planet_normal * 20.0);
 		float highlands = smoothstep(0.55, 0.85, terrain);
-		float lowlands = smoothstep(0.42, 0.22, terrain);
+		float lowlands = 1.0 - smoothstep(0.22, 0.42, terrain);
 		vec3 basin_color = mix(deep_color.rgb, low_color.rgb * 0.72, 0.35);
 		vec3 plateau_color = mix(low_color.rgb, mid_color.rgb, smoothstep(0.32, 0.68, terrain));
 		vec3 mountain_color = mix(mid_color.rgb, high_color.rgb, craters * 0.7 + dunes * 0.3);
@@ -169,15 +168,15 @@ vec3 shade_surface(vec3 planet_normal, float terrain, float moisture) {
 		// orbital close-ups: a full-hemisphere disk has large dFdx and the old
 		// 0.42 nyquist wiped almost all rock albedo (flat single colour).
 		float pixel_span = max(length(dFdx(planet_normal)) + length(dFdy(planet_normal)), 0.00001);
-		float requested_frequency = 26.0 * clamp(surface_detail_scale, 1.0, 3.0);
-		float nyquist = 0.95 / pixel_span;
-		float detail_frequency = min(requested_frequency, max(nyquist, requested_frequency * 0.45));
+		// Zoom changes visibility, never the coordinates of surface features.
+		float detail_frequency = 52.0;
+		float detail_visibility = 1.0 - smoothstep(0.15, 0.65, pixel_span * detail_frequency);
 		float rock = wave_noise(planet_normal * detail_frequency + vec3(seed * 0.12, -seed * 0.08, seed * 0.05));
 		float strata = wave_noise(planet_normal * detail_frequency * 0.43 + vec3(1.4, -2.2, seed * 0.03));
 		float ridge = 1.0 - abs(rock);
 		float land = smoothstep(ocean_level - 0.01, ocean_level + 0.05, terrain);
 		float material_detail = mix(0.94 + strata * 0.045, 0.91 + ridge * 0.13 + strata * 0.05, land);
-		color *= material_detail;
+		color *= mix(1.0, material_detail, detail_visibility);
 	}
 	return color;
 }
@@ -196,22 +195,31 @@ void fragment() {
 	float terrain = terrain_height(planet_normal);
 	float moisture = noise3d(planet_normal * 5.1 + vec3(-3.1, 5.7, 2.6));
 	vec3 color = shade_surface(planet_normal, terrain, moisture);
+	// Multi-scale albedo keeps close orbital views from becoming a flat wash.
+	float macro_albedo = noise3d(planet_normal * 7.5 + vec3(seed * 0.19, -1.7, 2.4));
+	float micro_albedo = noise3d(planet_normal * 31.0 + vec3(-2.3, seed * 0.11, 0.8));
+	color *= mix(0.86, 1.14, macro_albedo) * mix(0.94, 1.06, micro_albedo);
 
 	// Directional 3D sun lighting with 3D terrain normal relief
 	vec3 light = normalize(vec3(light_direction.x, -light_direction.y, 0.35));
 	vec3 lighting_normal = view_normal;
 	if (quality >= 1 && planet_kind != 4) {
-		vec3 displaced = view_normal * (1.0 + terrain * 0.08);
-		vec3 slope = normalize(cross(dFdx(displaced), dFdy(displaced)));
+		vec3 displaced = view_normal * (1.0 + terrain * 0.055);
+		vec3 slope_cross = cross(dFdx(displaced), dFdy(displaced));
+		vec3 slope = slope_cross / max(length(slope_cross), 1e-20);
 		if (dot(slope, view_normal) < 0.0) {
 			slope = -slope;
 		}
-		lighting_normal = normalize(mix(view_normal, slope, 0.65));
+		lighting_normal = normalize(mix(view_normal, slope, 0.52));
 	}
 	float sun_dot = dot(lighting_normal, light);
-	// Mocniejszy terminator: smoothstep zamiast liniowego clamp — wyraźna granica dnia i nocy
-	float diffuse = smoothstep(-0.22, 0.9, sun_dot) * 0.88 + 0.12;
+	// Keep a readable night side without flattening the day/night terminator.
+	// The old 12% floor crushed the darker palettes almost to black.
+	float diffuse = smoothstep(-0.22, 0.9, sun_dot) * 0.80 + 0.20;
 	color *= diffuse;
+	// A faint atmospheric bounce keeps colour in the shadows and makes the
+	// planet sit naturally against the dark space background.
+	color += atmosphere_color.rgb * atmosphere_color.a * (1.0 - smoothstep(-0.35, 0.45, sun_dot)) * 0.16;
 
 	if (planet_kind == 1 && quality >= 1) {
 		float spec = pow(max(dot(reflect(-light, view_normal), vec3(0.0, 0.0, 1.0)), 0.0), 26.0);
@@ -231,7 +239,7 @@ void fragment() {
 	float rim = pow(1.0 - z, 2.0);
 	float sun_facing = clamp(dot(view_normal, light) * 0.5 + 0.5, 0.0, 1.0);
 	// Atmosfera: jaśniejsza od strony słońca, słabsza w cieniu — realistyczny half-arc glow
-	float atmo_strength = atmosphere_color.a * 3.2;
+	float atmo_strength = atmosphere_color.a * 3.8;
 	color += atmosphere_color.rgb * rim * atmo_strength * (sun_facing * 0.75 + 0.25);
 	// Dodaj blask limb przy zachodzie słońca (krawędź terminator)
 	float terminator_rim = pow(clamp(1.0 - abs(dot(view_normal, light) * 1.8), 0.0, 1.0), 3.0);

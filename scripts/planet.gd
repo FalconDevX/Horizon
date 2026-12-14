@@ -2,6 +2,7 @@ class_name ProcPlanet
 extends Node2D
 
 const SPHERE_SHADER := preload("res://shaders/planet_surface.gdshader")
+const ATMOSPHERE_SHADER := preload("res://shaders/planet_atmosphere.gdshader")
 const SCREEN_WIDTH_RATIO := 0.37
 const SCREEN_HEIGHT_RATIO := 0.42
 
@@ -34,6 +35,7 @@ var _ocean_level: float = 0.42
 var _cloud_spin: float = 0.0
 var _has_clouds: bool = false
 var _sphere_visual: Sprite2D
+var _atmosphere_visual: Sprite2D
 var visual_quality: int = 2
 var _next_visual_refresh_frame := 0
 
@@ -97,7 +99,19 @@ func _build_sphere_visual() -> void:
 	_sphere_visual.z_index = 1
 	var img := Image.create(4, 4, false, Image.FORMAT_RGBA8)
 	img.fill(Color.WHITE)
-	_sphere_visual.texture = ImageTexture.create_from_image(img)
+	var white_texture := ImageTexture.create_from_image(img)
+	_atmosphere_visual = Sprite2D.new()
+	_atmosphere_visual.name = "AtmosphereGlow"
+	_atmosphere_visual.z_index = 0
+	_atmosphere_visual.texture = white_texture
+	_atmosphere_visual.scale = Vector2.ONE * (radius * atmo_scale * 0.5)
+	var atmosphere_material := ShaderMaterial.new()
+	atmosphere_material.shader = ATMOSPHERE_SHADER
+	atmosphere_material.set_shader_parameter("atmosphere_color", atmo_color)
+	atmosphere_material.set_shader_parameter("planet_ratio", 1.0 / atmo_scale)
+	_atmosphere_visual.material = atmosphere_material
+	add_child(_atmosphere_visual)
+	_sphere_visual.texture = white_texture
 	_sphere_visual.scale = Vector2.ONE * (radius * 0.5)
 	var material := ShaderMaterial.new()
 	material.shader = SPHERE_SHADER
@@ -313,6 +327,8 @@ func tick(delta: float) -> void:
 	global_position = center + Vector2(cos(orbit_angle), sin(orbit_angle)) * orbit_radius
 	if _sphere_visual and _sphere_visual.material is ShaderMaterial:
 		_sphere_visual.rotation = -rotation
+		if _atmosphere_visual:
+			_atmosphere_visual.rotation = -rotation
 		var cam := get_viewport().get_camera_2d()
 		var screen_radius := radius * (cam.zoom.x if cam else 1.0)
 		# Tiny worlds are not readable individually.  Do not update their shader,
@@ -329,6 +345,8 @@ func tick(delta: float) -> void:
 		var light_direction := sun_world.normalized() if sun_world.length_squared() > 1.0 else Vector2(-0.7, -0.45)
 		var material := _sphere_visual.material as ShaderMaterial
 		material.set_shader_parameter("light_direction", light_direction)
+		if _atmosphere_visual and _atmosphere_visual.material is ShaderMaterial:
+			(_atmosphere_visual.material as ShaderMaterial).set_shader_parameter("light_direction", light_direction)
 		material.set_shader_parameter("inverse_view_rotation", sphere_view_basis().inverse())
 		material.set_shader_parameter("cloud_time", _cloud_spin)
 		# Same richness as surface mode: full quality/lod whenever the disk is on screen.
@@ -378,6 +396,14 @@ func predicted_state(dt_ahead: float) -> Dictionary:
 	return {"position": pos, "velocity": vel, "angle": angle}
 
 
+func orbital_acceleration(dt_ahead: float = 0.0) -> Vector2:
+	var acceleration := Vector2.ZERO
+	if parent_body is ProcPlanet:
+		acceleration = (parent_body as ProcPlanet).orbital_acceleration(dt_ahead)
+	var angle := orbit_angle + orbit_speed * dt_ahead
+	return acceleration - Vector2.from_angle(angle) * (orbit_speed * orbit_speed * orbit_radius)
+
+
 func gravity_at(world: Vector2) -> Vector2:
 	return OrbitalPhysics.gravity_at(world, global_position, mu, radius * 0.55)
 
@@ -389,21 +415,9 @@ func _draw() -> void:
 
 
 func _draw_atmosphere() -> void:
-	var cam := get_viewport().get_camera_2d()
-	var screen_r := radius * (cam.zoom.x if cam else 1.0)
-	if screen_r < 10.0:
-		return
-	var layers := 14 if screen_r > 100.0 else (9 if screen_r > 36.0 else 5)
-	var shell := maxf((atmo_scale - 1.0) * radius, radius * 0.08)
-	var width := maxf(shell / float(layers) * 1.75, 1.25)
-	for i in layers:
-		var t := float(i) / float(layers - 1)
-		var r := radius * lerpf(1.0, atmo_scale, t)
-		var c := atmo_color
-		# Dense near the limb, falling off outward. Arc rings only â€” never
-		# fill the planet disk (filled circles hid a failed sphere completely).
-		c.a = atmo_color.a * pow(1.0 - t, 1.4) * 0.65
-		draw_arc(Vector2.ZERO, r, 0.0, TAU, 96, c, width, true)
+	# The continuous atmosphere shader replaces stacked arcs, which exposed
+	# visible concentric bands and gaps at close zoom levels.
+	pass
 
 
 func _draw_rings(alpha: float) -> void:

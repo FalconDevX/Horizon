@@ -216,7 +216,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_P:
 				_begin_orbit_edit()
 			KEY_B:
-				if _can_enter_hangar():
+				if not SurveyShip.HANGAR_ENABLED:
+					hud.notify("Hangar modułowy jest tymczasowo wyłączony")
+				elif _can_enter_hangar():
 					get_tree().change_scene_to_file("res://scenes/hangar.tscn")
 				else:
 					hud.notify("Hangar tylko na powierzchni lub w spokoju")

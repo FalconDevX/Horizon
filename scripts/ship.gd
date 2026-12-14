@@ -1,4 +1,4 @@
-﻿class_name SurveyShip
+class_name SurveyShip
 extends CharacterBody2D
 
 const SAS_TORQUE := 1.35
@@ -14,6 +14,11 @@ const CAMERA_ZOOM_MIN := 0.0000005
 const CAMERA_ZOOM_MAX := 50.0
 const CAMERA_ZOOM_STEP := 2.15
 const ENERGY_MAX := 100.0
+const PLACEHOLDER_TEXTURE := preload("res://assets/ship-placeholder.png")
+# Temporary presentation mode. The module graph still supplies physics and
+# resources, but its editor and procedural drawing stay disabled.
+const MODULE_VISUALS_ENABLED := false
+const HANGAR_ENABLED := false
 
 var graph := ModuleGraph.new()
 var throttle: float = 0.0
@@ -458,11 +463,20 @@ var autopilot_state: AutopilotState = AutopilotState.OFF
 var orbit_state: OrbitState = null
 var _burn_direction: Vector2 = Vector2.ZERO
 var _burn_accumulated_dv: float = 0.0
+var autopilot_controller: AutopilotController = null
+
+
+func get_autopilot_controller() -> AutopilotController:
+	if autopilot_controller == null:
+		autopilot_controller = AutopilotController.new(self)
+	return autopilot_controller
+
 
 func engage_orbit_autopilot(target: ProcPlanet) -> void:
 	if target == null:
 		return
 	autopilot_target = target
+	get_autopilot_controller().engage(target)
 	autopilot_state = AutopilotState.ANALYZE
 	autopilot_phase = "analyzing"
 	autopilot_delta_v = 0.0
@@ -477,6 +491,8 @@ func cancel_autopilot() -> void:
 	var was_active := autopilot_target != null
 	autopilot_target = null
 	_autopilot_direction = 0.0
+	if autopilot_controller != null:
+		autopilot_controller.cancel()
 	autopilot_state = AutopilotState.OFF
 	autopilot_phase = "off"
 	autopilot_delta_v = 0.0
@@ -486,271 +502,39 @@ func cancel_autopilot() -> void:
 	if was_active:
 		throttle = 0.0
 
+
 func _tick_autopilot(delta: float) -> void:
 	if not is_instance_valid(autopilot_target) or fuel <= 0.0:
 		cancel_autopilot()
 		return
-		
-	# Odsiwiez stan orbity na podstawie obecnego SOI
-	var status = universe.orbit_status(global_position, velocity)
-	var focus: ProcPlanet = status["focus"]
-	var center_pos := Vector2.ZERO
-	var center_vel := Vector2.ZERO
-	var center_mu := universe.sun_mu()
-	var center_rad := universe.sun_radius
-	
-	if focus != null:
-		center_pos = focus.global_position
-		center_vel = focus.inertial_velocity()
-		center_mu = focus.mu
-		center_rad = focus.radius
-		
-	var rel := global_position - center_pos
-	var rel_v := velocity - center_vel
-	orbit_state = OrbitalPhysics.calculate_state(rel, rel_v, center_mu, center_rad)
-	
-	match autopilot_state:
-		AutopilotState.ANALYZE:
-			_ap_analyze()
-		AutopilotState.PLAN_TRANSFER:
-			_ap_plan_transfer()
-		AutopilotState.ORIENT_FOR_BURN:
-			_ap_orient()
-		AutopilotState.COAST_TO_TRIGGER:
-			_ap_coast()
-		AutopilotState.EXECUTE_BURN:
-			_ap_execute_burn(delta)
-		AutopilotState.ORBIT_HOLD:
-			_ap_orbit_hold()
-		AutopilotState.COLLISION_AVOIDANCE:
-			_ap_collision_avoidance()
-			
-func _ap_analyze() -> void:
-	autopilot_phase = "analyzing"
-	
-	var status = universe.orbit_status(global_position, velocity)
-	var focus: ProcPlanet = status["focus"]
-	var target_parent = null # Zakladamy, ze celem jest planeta krazaca wokol Slonca
-	
-	# Bezpieczenstwo wokol obecnego ciala
-	if focus != null:
-		var safe_alt = maxf(focus.lowest_orbit_altitude() * 0.85, focus.atmosphere_height() * 1.15)
-		if status["alt"] < safe_alt and status["relative_velocity"].dot(status["relative_position"]) < 0.0:
-			if status["time_to_pe"] < 120.0 or status["alt"] < safe_alt * 1.5:
-				autopilot_state = AutopilotState.COLLISION_AVOIDANCE
-				return
-				
-	if focus == autopilot_target:
-		var desired_radius = autopilot_target.radius + get_target_orbit_altitude(autopilot_target)
-		var r_error = maxf(absf(orbit_state.periapsis_radius - desired_radius), absf(orbit_state.apoapsis_radius - desired_radius))
-		if r_error < maxf(1500.0, desired_radius * 0.02) and orbit_state.eccentricity < 0.02:
-			autopilot_state = AutopilotState.ORBIT_HOLD
-			return
-			
-	autopilot_state = AutopilotState.PLAN_TRANSFER
-	
-func _ap_plan_transfer() -> void:
-	autopilot_phase = "planning"
+
+	var ap := get_autopilot_controller()
+	ap.tick(delta)
+
+	_autopilot_heading = ap.desired_heading
+	throttle = ap.desired_throttle
+	autopilot_phase = str(ap.telemetry.get("phase", "off"))
+	autopilot_delta_v = float(ap.telemetry.get("remaining_delta_v", 0.0))
+	orbit_state = ap.orbit_state
+
 	autopilot_maneuvers.clear()
 	autopilot_maneuver_index = 0
-	
-	var status = universe.orbit_status(global_position, velocity)
-	var focus: ProcPlanet = status["focus"]
-	
-	# SCENARIUSZ 1: Jestesmy w docelowym SOI (lub przechwytywanie z hiperboli)
-	if focus == autopilot_target:
-		var desired_radius = autopilot_target.radius + get_target_orbit_altitude(autopilot_target)
-		if not orbit_state.is_bound or orbit_state.eccentricity > 1.0:
-			var capture_speed := OrbitalPhysics.circular_speed(autopilot_target.mu, desired_radius)
-			var pe_speed := sqrt(maxf(autopilot_target.mu * (2.0 / orbit_state.periapsis_radius - 1.0 / orbit_state.semi_major_axis), 0.0))
-			if not is_finite(orbit_state.semi_major_axis) or orbit_state.semi_major_axis <= 0:
-				pe_speed = sqrt(autopilot_target.mu * (2.0 / orbit_state.periapsis_radius) + velocity.length_squared()) # Przyblizenie hiperboliczne
-			var capture_dv := maxf(0.0, pe_speed - capture_speed)
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.RETROGRADE, maxf(capture_dv, 8.0), Maneuver.Trigger.PERIAPSIS, "capture orbit"))
-			autopilot_state = AutopilotState.ORIENT_FOR_BURN
-			return
-			
-		if orbit_state.eccentricity > 0.05:
-			var v_ap = sqrt(autopilot_target.mu * (2.0 / orbit_state.apoapsis_radius - 1.0 / orbit_state.semi_major_axis))
-			var v_circ = OrbitalPhysics.circular_speed(autopilot_target.mu, orbit_state.apoapsis_radius)
-			var dv = v_circ - v_ap
-			if dv > 0:
-				autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE, dv, Maneuver.Trigger.APOAPSIS, "circularize"))
-			else:
-				autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.RETROGRADE, -dv, Maneuver.Trigger.APOAPSIS, "circularize"))
-			autopilot_state = AutopilotState.ORIENT_FOR_BURN
-			return
-			
-		var r1 = orbit_state.semi_major_axis
-		var r2 = desired_radius
-		var v1 = OrbitalPhysics.circular_speed(autopilot_target.mu, r1)
-		var v_transfer_pe = sqrt(autopilot_target.mu * (2.0 / r1 - 1.0 / ((r1 + r2) / 2.0)))
-		var dv1 = v_transfer_pe - v1
-		var dv2 = OrbitalPhysics.circular_speed(autopilot_target.mu, r2) - sqrt(autopilot_target.mu * (2.0 / r2 - 1.0 / ((r1 + r2) / 2.0)))
-		
-		if dv1 > 0:
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE, dv1, Maneuver.Trigger.IMMEDIATE, "hohmann 1"))
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE, dv2, Maneuver.Trigger.APOAPSIS, "hohmann 2"))
-		else:
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.RETROGRADE, -dv1, Maneuver.Trigger.IMMEDIATE, "hohmann 1"))
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.RETROGRADE, -dv2, Maneuver.Trigger.PERIAPSIS, "hohmann 2"))
-		autopilot_state = AutopilotState.ORIENT_FOR_BURN
-		return
-		
-	# SCENARIUSZ 2: Jestesmy w obcym SOI (Ucieczka do Slonca)
-	if focus != null:
-		# Zeby uciec prosto w kirunku Slonca (lub zgrubnie prograde planety) - uproszczony system ucieczki:
-		# Odpalamy z calej sily PROGRADE na Periapsis az zrobimy hiperbole.
-		if orbit_state.eccentricity < 1.0:
-			var v_esc = sqrt(2.0 * focus.mu / orbit_state.periapsis_radius)
-			var v_curr_pe = sqrt(focus.mu * (2.0 / orbit_state.periapsis_radius - 1.0 / orbit_state.semi_major_axis))
-			var dv_escape = (v_esc - v_curr_pe) + 50.0 # extra 50 m/s for clean escape
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE, dv_escape, Maneuver.Trigger.PERIAPSIS, "escape burn"))
-			autopilot_state = AutopilotState.ORIENT_FOR_BURN
-		else:
-			# Juz uciekamy, czekamy az wyjdziemy z SOI
-			autopilot_state = AutopilotState.COAST_TO_TRIGGER
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE, 0.0, Maneuver.Trigger.IMMEDIATE, "coasting to sun"))
-		return
-		
-	# SCENARIUSZ 3: Przestrzen miedzyplanetarna (Slonce)
-	if focus == null:
-		# Upraszczamy: robimy transfer Hohmanna miedzy orbitami slonecznymi.
-		# W rzeczwistosci statki kaza na siebie dlugo czekac, zrobimy tu prosty manewr zmiany orbit.
-		var sun_mu = universe.sun_mu()
-		var r1 = orbit_state.semi_major_axis
-		var r2 = autopilot_target.orbit_radius
-		var v1 = OrbitalPhysics.circular_speed(sun_mu, r1)
-		var v_transfer_pe = sqrt(sun_mu * (2.0 / r1 - 1.0 / ((r1 + r2) / 2.0)))
-		var dv1 = v_transfer_pe - v1
-		
-		# Do celow lotu bez fazowania (gra arkadowa z faza 2D, mozna odpalic od razu by skrzyzowac orbity):
-		if orbit_state.eccentricity > 0.05:
-			# Circularize first if our solar orbit is highly eccentric
-			var v_ap = sqrt(sun_mu * (2.0 / orbit_state.apoapsis_radius - 1.0 / orbit_state.semi_major_axis))
-			var v_circ = OrbitalPhysics.circular_speed(sun_mu, orbit_state.apoapsis_radius)
-			var dv = v_circ - v_ap
-			autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE if dv > 0 else Maneuver.Direction.RETROGRADE, absf(dv), Maneuver.Trigger.APOAPSIS, "solar circularize"))
-		else:
-			if dv1 > 0:
-				autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.PROGRADE, dv1, Maneuver.Trigger.IMMEDIATE, "solar hohmann"))
-			else:
-				autopilot_maneuvers.append(Maneuver.new(Maneuver.Direction.RETROGRADE, -dv1, Maneuver.Trigger.IMMEDIATE, "solar hohmann"))
-		autopilot_state = AutopilotState.ORIENT_FOR_BURN
-		return
+	match ap.mode:
+		AutopilotController.Mode.APPROACH:
+			autopilot_state = AutopilotState.PLAN_TRANSFER
+		AutopilotController.Mode.MATCH_ORBIT:
+			autopilot_state = AutopilotState.CIRCULARIZE
+		AutopilotController.Mode.ORBIT_HOLD:
+			autopilot_state = AutopilotState.ORBIT_HOLD
+		AutopilotController.Mode.FAILED:
+			autopilot_state = AutopilotState.OFF
+		_:
+			autopilot_state = AutopilotState.ANALYZE
 
-func _ap_orient() -> void:
-	if autopilot_maneuver_index >= autopilot_maneuvers.size():
-		autopilot_state = AutopilotState.ANALYZE
-		return
-		
-	var m = autopilot_maneuvers[autopilot_maneuver_index]
-	autopilot_phase = "orienting (" + m.label + ")"
-	
-	_burn_direction = _get_maneuver_direction(m.direction)
-	_autopilot_heading = _burn_direction.angle()
-	
-	var alignment = absf(angle_difference(rotation, _autopilot_heading))
-	if alignment < 0.05 and absf(angular_velocity) < 0.02:
-		# Zorientowany, czekaj na trigger
-		autopilot_state = AutopilotState.COAST_TO_TRIGGER
 
-func _ap_coast() -> void:
-	var m = autopilot_maneuvers[autopilot_maneuver_index]
-	autopilot_phase = "coast to " + ( "ap" if m.trigger == Maneuver.Trigger.APOAPSIS else ("pe" if m.trigger == Maneuver.Trigger.PERIAPSIS else "burn") )
-	
-	_burn_direction = _get_maneuver_direction(m.direction)
-	_autopilot_heading = _burn_direction.angle()
-	
-	var time_left = 0.0
-	if m.trigger == Maneuver.Trigger.APOAPSIS:
-		time_left = orbit_state.time_to_ap
-	elif m.trigger == Maneuver.Trigger.PERIAPSIS:
-		time_left = orbit_state.time_to_pe
-		
-	# Rozpocznij burn na połowę czasu przed apsydą
-	var accel = maxf(ControlModel.main_acceleration(self), 0.01)
-	var burn_duration = m.remaining_delta_v / accel
-	
-	if m.trigger == Maneuver.Trigger.IMMEDIATE or time_left <= burn_duration * 0.5 + 0.1:
-		# Zablokuj kierunek burna w momencie startu!
-		_burn_direction = _get_maneuver_direction(m.direction)
-		_autopilot_heading = _burn_direction.angle()
-		_burn_accumulated_dv = 0.0
-		autopilot_state = AutopilotState.EXECUTE_BURN
-		
-func _ap_execute_burn(delta: float) -> void:
-	var m = autopilot_maneuvers[autopilot_maneuver_index]
-	autopilot_phase = "burning (" + m.label + ")"
-	autopilot_delta_v = m.remaining_delta_v
-	_autopilot_heading = _burn_direction.angle()
-	
-	var alignment = absf(angle_difference(rotation, _autopilot_heading))
-	if alignment > 0.3:
-		throttle = 0.0
-		return # Czekaj aż znowu się obróci
-		
-	var accel = maxf(ControlModel.main_acceleration(self), 0.01)
-	var stopping_dv = accel * delta * 2.0
-	
-	if m.remaining_delta_v > 20.0:
-		throttle = 1.0
-	elif m.remaining_delta_v > 5.0:
-		throttle = 0.5
-	elif m.remaining_delta_v > stopping_dv:
-		throttle = 0.15
-	else:
-		throttle = 0.0
-		autopilot_maneuver_index += 1
-		autopilot_state = AutopilotState.ANALYZE
-		
-func _consume_autopilot_maneuver(dt: float, actual_velocity_delta: Vector2) -> void:
-	if autopilot_state != AutopilotState.EXECUTE_BURN or autopilot_maneuver_index >= autopilot_maneuvers.size():
-		return
-	var m = autopilot_maneuvers[autopilot_maneuver_index]
-	# Mierzymy rzeczywiste dostarczone delta_v wzdluz zablokowanego wektora ciągu
-	var delivered = actual_velocity_delta.dot(_burn_direction)
-	if delivered > 0.0:
-		m.remaining_delta_v = maxf(0.0, m.remaining_delta_v - delivered)
-		
-func _ap_orbit_hold() -> void:
-	autopilot_phase = "orbit hold"
-	throttle = 0.0
-	# Jeśli orbita ucieknie poza tolerancję, wyślij do ANALYZE
-	var desired_radius = autopilot_target.radius + get_target_orbit_altitude(autopilot_target)
-	var r_error = maxf(absf(orbit_state.periapsis_radius - desired_radius), absf(orbit_state.apoapsis_radius - desired_radius))
-	if r_error > maxf(2500.0, desired_radius * 0.05) or orbit_state.eccentricity > 0.05:
-		autopilot_state = AutopilotState.ANALYZE
-		
-func _ap_collision_avoidance() -> void:
-	autopilot_phase = "collision avoidance"
-	# Radial out burn by szybko podnieść periapsis
-	_burn_direction = (global_position - autopilot_target.global_position).normalized()
-	_autopilot_heading = _burn_direction.angle()
-	
-	var alignment = absf(angle_difference(rotation, _autopilot_heading))
-	if alignment < 0.1:
-		throttle = 1.0
-	else:
-		throttle = 0.0
-		
-	var safe_alt = maxf(autopilot_target.lowest_orbit_altitude() * 0.85, autopilot_target.atmosphere_height() * 1.15)
-	if orbit_state.periapsis_altitude > safe_alt * 1.1 and orbit_state.radial_velocity >= -10.0:
-		throttle = 0.0
-		autopilot_state = AutopilotState.ANALYZE
-		
-func _get_maneuver_direction(direction_type: int) -> Vector2:
-	var radial = (global_position - autopilot_target.global_position).normalized()
-	if radial.is_zero_approx(): radial = Vector2.RIGHT
-	var rel_v = velocity - autopilot_target.inertial_velocity()
-	var prograde = rel_v.normalized()
-	if prograde.is_zero_approx(): prograde = radial.orthogonal()
-	
-	match direction_type:
-		Maneuver.Direction.RETROGRADE: return -prograde
-		Maneuver.Direction.RADIAL_OUT: return radial
-		Maneuver.Direction.RADIAL_IN: return -radial
-		_: return prograde
+func _consume_autopilot_maneuver(_dt: float, _actual_velocity_delta: Vector2) -> void:
+	pass
+
 func frame_near(planet: ProcPlanet) -> void:
 	var viewport := get_viewport_rect().size
 	var target_screen_radius := ProcPlanet.target_screen_radius(viewport)
@@ -814,7 +598,10 @@ func _draw() -> void:
 	var zoom := _cam.zoom.x if _cam else camera_zoom
 	var line_w := 1.5 / maxf(zoom, 0.000001)
 
-	graph.draw_on(self, Vector2.ZERO, 0.0, visual_scale, throttle, fuel > 0.0)
+	if MODULE_VISUALS_ENABLED:
+		graph.draw_on(self, Vector2.ZERO, 0.0, visual_scale, throttle, fuel > 0.0)
+	else:
+		draw_placeholder_on(self, Vector2.ZERO, 0.0, visual_scale)
 
 	if _aiming:
 		var aim_local := to_local(get_global_mouse_position())
@@ -830,6 +617,20 @@ func _draw() -> void:
 			draw_arc(aim_end, ring_r, 0.0, TAU, 24, Color(0.35, 1.0, 0.48, 0.45), line_w, true)
 
 	_draw_velocity_marker(visual_rim, zoom, line_w)
+
+
+func placeholder_size(scale_factor: float = 1.0) -> Vector2:
+	var length := maxf(hull_radius() * 2.35, 26.0) * scale_factor
+	return Vector2(length, length * 0.667)
+
+
+func draw_placeholder_on(canvas: CanvasItem, center: Vector2, angle: float, scale_factor: float = 1.0) -> void:
+	if canvas == null or PLACEHOLDER_TEXTURE == null:
+		return
+	var size := placeholder_size(scale_factor)
+	canvas.draw_set_transform(center, angle, Vector2.ONE)
+	canvas.draw_texture_rect(PLACEHOLDER_TEXTURE, Rect2(-size * 0.5, size), false)
+	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 func _draw_velocity_marker(visual_rim: float, zoom: float, line_w: float) -> void:

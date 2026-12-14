@@ -783,14 +783,17 @@ func _draw_local_ship(projection: Dictionary) -> void:
 	var ship_scale := _ship_visual_scale(projection)
 	var ship_radius_px := maxf(ship.hull_radius() * ship_scale.x, 14.0)
 
-	ship.graph.draw_on(
-		_paint,
-		center,
-		_ground_heading.angle(),
-		ship_scale.x,
-		ship.throttle,
-		ship.fuel > 0.0
-	)
+	if SurveyShip.MODULE_VISUALS_ENABLED:
+		ship.graph.draw_on(
+			_paint,
+			center,
+			_ground_heading.angle(),
+			ship_scale.x,
+			ship.throttle,
+			ship.fuel > 0.0
+		)
+	else:
+		ship.draw_placeholder_on(_paint, center, _ground_heading.angle(), ship_scale.x)
 
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 		var cursor := _paint.get_local_mouse_position()

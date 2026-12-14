@@ -68,3 +68,11 @@ func radial_out(rel_pos: Vector2) -> Vector2:
 
 func radial_in(rel_pos: Vector2) -> Vector2:
 	return -radial_out(rel_pos)
+
+
+func tangential(rel_pos: Vector2, rel_vel: Vector2) -> Vector2:
+	var radial := radial_out(rel_pos)
+	var tangent := radial.orthogonal()
+	if rel_pos.cross(rel_vel) < 0.0:
+		tangent = -tangent
+	return tangent
